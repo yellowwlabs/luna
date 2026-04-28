@@ -1,0 +1,183 @@
+pragma language_version >= 0.20;
+
+import CompactStandardLibrary;
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ZeroReveal — Privacy-preserving identity & document verification
+//
+// Three-tier architecture (PRD §4):
+//   • Documents map  → IdentityRegistry role  (source of truth for commitments)
+//   • Circuit proofs → ZKVerifier role         (cryptographic auth)
+//   • Access grants  → AppGateway role         (business-logic disclosure)
+//
+// Ledger exposure rule (PRD §7 CRITICAL):
+//   All ledger data is public. PII is stored off-chain (IPFS/Pinata).
+//   Only content hashes, commitments, and encrypted keys land on-chain.
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Use-case tags align with PRD §3
+// "airline" | "hackathon" | "legal-evidence"
+
+struct DocumentRecord {
+    contentHash:      Bytes<32>,
+    storageCid:       Opaque<"string">,
+    ownerCommitment:  Bytes<32>,
+    fileType:         Opaque<"string">,
+    useCase:          Opaque<"string">,
+    isActive:         Boolean
+}
+
+struct AccessGrant {
+    encryptedKey:    Opaque<"string">,
+    nonce:           Opaque<"string">,
+    senderPublicKey: Opaque<"string">
+}
+
+// ── Ledger (public on-chain state) ─────────────────────────────────────────
+
+export ledger documents:    Map<Bytes<32>, DocumentRecord>;
+export ledger accessGrants: Map<Bytes<32>, AccessGrant>;
+export ledger documentCount: Counter;
+
+// ── Private witness ────────────────────────────────────────────────────────
+
+witness secretKey(): Bytes<32>;
+
+// ── Constructor ────────────────────────────────────────────────────────────
+
+constructor() {
+    // Ledger maps and counter start empty/zero by default
+}
+
+// ── Pure helper ────────────────────────────────────────────────────────────
+
+// Composite key for the accessGrants map: prevents cross-document grant collisions
+export circuit computeGrantKey(
+    documentId:          Bytes<32>,
+    recipientCommitment: Bytes<32>
+): Bytes<32> {
+    return persistentHash<Vector<2, Bytes<32>>>([documentId, recipientCommitment]);
+}
+
+// ── Document registry circuits ─────────────────────────────────────────────
+
+// Register a new document commitment (no raw PII stored on-chain).
+// ownerCommitment = persistentHash<Bytes<32>>(secretKey) computed off-chain.
+export circuit registerDocument(
+    documentId:      Bytes<32>,
+    contentHash:     Bytes<32>,
+    storageCid:      Opaque<"string">,
+    ownerCommitment: Bytes<32>,
+    fileType:        Opaque<"string">,
+    useCase:         Opaque<"string">
+): [] {
+    documents.insert(disclose(documentId), DocumentRecord {
+        contentHash:     disclose(contentHash),
+        storageCid:      disclose(storageCid),
+        ownerCommitment: disclose(ownerCommitment),
+        fileType:        disclose(fileType),
+        useCase:         disclose(useCase),
+        isActive:        true
+    });
+    documentCount.increment(1);
+}
+
+// ZK-verify a document's content hash — returns a boolean, never raw data.
+// The verifier sees only true/false (green checkmark), not the underlying PII.
+export circuit verifyDocument(
+    documentId:   Bytes<32>,
+    providedHash: Bytes<32>
+): Boolean {
+    const doc = documents.lookup(disclose(documentId));
+    return doc.contentHash == disclose(providedHash) && doc.isActive;
+}
+
+// Owner updates content hash + CID (e.g. hackathon submission revision).
+export circuit updateDocument(
+    documentId:    Bytes<32>,
+    newContentHash: Bytes<32>,
+    newStorageCid:  Opaque<"string">
+): [] {
+    const doc = documents.lookup(disclose(documentId));
+    assert(persistentHash<Bytes<32>>(secretKey()) == doc.ownerCommitment, "Not authorized");
+    assert(doc.isActive, "Document deleted");
+    documents.insert(disclose(documentId), DocumentRecord {
+        contentHash:     disclose(newContentHash),
+        storageCid:      disclose(newStorageCid),
+        ownerCommitment: doc.ownerCommitment,
+        fileType:        doc.fileType,
+        useCase:         doc.useCase,
+        isActive:        true
+    });
+}
+
+// Soft-delete — preserves audit trail, blocks further mutations.
+export circuit deactivateDocument(documentId: Bytes<32>): [] {
+    const doc = documents.lookup(disclose(documentId));
+    assert(persistentHash<Bytes<32>>(secretKey()) == doc.ownerCommitment, "Not authorized");
+    documents.insert(disclose(documentId), DocumentRecord {
+        contentHash:     doc.contentHash,
+        storageCid:      doc.storageCid,
+        ownerCommitment: doc.ownerCommitment,
+        fileType:        doc.fileType,
+        useCase:         doc.useCase,
+        isActive:        false
+    });
+}
+
+// Read a document record (public data — CID + hashes, never raw PII).
+export circuit getDocument(documentId: Bytes<32>): DocumentRecord {
+    return documents.lookup(disclose(documentId));
+}
+
+// ── Access-control circuits (Selective Disclosure, PRD §2) ─────────────────
+
+// Owner wraps the symmetric decryption key for a specific recipient
+// and stores it on-chain under a composite key.
+// The recipient's raw identity is never disclosed — only their commitment.
+export circuit grantAccess(
+    documentId:          Bytes<32>,
+    recipientCommitment: Bytes<32>,
+    encryptedKey:        Opaque<"string">,
+    nonce:               Opaque<"string">,
+    senderPublicKey:     Opaque<"string">
+): [] {
+    const doc = documents.lookup(disclose(documentId));
+    assert(persistentHash<Bytes<32>>(secretKey()) == doc.ownerCommitment, "Not authorized");
+    assert(doc.isActive, "Document deleted");
+    const grantKey = computeGrantKey(disclose(documentId), disclose(recipientCommitment));
+    accessGrants.insert(grantKey, AccessGrant {
+        encryptedKey:    disclose(encryptedKey),
+        nonce:           disclose(nonce),
+        senderPublicKey: disclose(senderPublicKey)
+    });
+}
+
+// Owner revokes a previously issued access grant.
+export circuit revokeAccess(
+    documentId:          Bytes<32>,
+    recipientCommitment: Bytes<32>
+): [] {
+    const doc = documents.lookup(disclose(documentId));
+    assert(persistentHash<Bytes<32>>(secretKey()) == doc.ownerCommitment, "Not authorized");
+    const grantKey = computeGrantKey(disclose(documentId), disclose(recipientCommitment));
+    accessGrants.remove(grantKey);
+}
+
+// Boolean membership check — safe to call by anyone (pure visibility).
+export circuit hasAccess(
+    documentId:          Bytes<32>,
+    recipientCommitment: Bytes<32>
+): Boolean {
+    const grantKey = computeGrantKey(disclose(documentId), disclose(recipientCommitment));
+    return accessGrants.member(grantKey);
+}
+
+// Retrieve the wrapped decryption key for an authorised recipient.
+export circuit getAccessGrant(
+    documentId:          Bytes<32>,
+    recipientCommitment: Bytes<32>
+): AccessGrant {
+    const grantKey = computeGrantKey(disclose(documentId), disclose(recipientCommitment));
+    return accessGrants.lookup(grantKey);
+}
